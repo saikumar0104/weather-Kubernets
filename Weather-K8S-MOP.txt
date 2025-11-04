@@ -1,0 +1,273 @@
+Launch an EC2 Intsnace t2.medium and install AWS CLI and KUBECTL and EKSCTL
+
+#Install kubectl
+
+curl -o kubectl https://amazon-eks.s3.us-west-2.amazonaws.com/1.19.6/2021-01-05/bin/linux/amd64/kubectl
+chmod +x ./kubectl
+sudo mv ./kubectl /usr/local/bin
+kubectl version --short --client
+
+#Install AWS CLI v2
+
+curl "https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip" -o "awscliv2.zip"
+sudo apt install unzip
+unzip awscliv2.zip
+sudo ./aws/install -i /usr/local/aws-cli -b /usr/local/bin --update
+
+
+#Install eksctl
+
+curl --silent --location "https://github.com/weaveworks/eksctl/releases/latest/download/eksctl_$(uname -s)_amd64.tar.gz" | tar xz -C /tmp
+sudo mv /tmp/eksctl /usr/local/bin
+eksctl version
+
+-------------------------------------------Configure AWS CLI with ACCESS KEY AND SECRET KEY------------------------
+
+aws configure
+
+-------------------------------------------Now Create EKS cluster and NodeGroup-------------------------------------
+eks-cluster.yaml:
+
+apiVersion: eksctl.io/v1alpha5
+kind: ClusterConfig
+
+metadata:
+  name: my-eks-cluster
+  region: ap-south-1
+
+vpc:
+  subnets:
+    public:
+      ap-south-1a: { id: "subnet-XXXXXXXXXXXXXXXXX" }
+      ap-south-1b: { id: "subnet-YYYYYYYYYYYYYYYYY" }
+
+
+nodeGroups:
+  - name: ng-1
+    instanceType: t3.medium
+    desiredCapacity: 2
+    minSize: 1
+    maxSize: 3
+    ssh:
+      publicKeyName: GRAFANA
+
+Note: GRAFANA is my public key name 
+
+#it will create cluster and nodegroup
+
+#create and delete command:
+eksctl create cluster -f eks-cluster.yaml
+eksctl delete cluster -f eks-cluster.yaml
+eksctl delete cluster -f eks-cluster.yaml --disable-nodegroup-eviction --wait
+
+#incase u hadn't used yml
+eksctl delete cluster --name my-eks-cluster --region ap-south-1 --wait=false
+eksctl delete cluster --name my-eks-cluster --region ap-south-1
+
+#Command to verify whether cluster is created or not:
+aws eks list-clusters --region ap-south-1
+or
+aws eks list-clusters 
+
+#check: cluster status and nodegrp status
+eksctl get cluster --name my-eks-cluster --region ap-south-1         --> tell active
+eksctl get nodegroup --cluster my-eks-cluster --region ap-south-1   
+
+eksctl get nodegroup --cluster my-eks-cluster --name ng-1 --region ap-south-1 --output json
+get nodegroup --cluster my-eks-cluster --region ap-south-1 -o json | jq '.[].Status''      --> give result "CREATE_COMPLETE" 
+
+----------------------------------------Once cluster is created git connect to cluster---------------------------------
+
+#connect to cluster:
+aws eks update-kubeconfig --name my-eks-cluster --region ap-south-1
+kubectl config current-context   --> To see which cluster configuration kubectl is currently using
+
+kubectl get namespaces
+kubectl get pods -n monitoring
+kubectl get svc -n monitoring
+
+--------------------------------------Delete Commands------------------------------------------------------------------
+#To delete perticular service permanently:
+kubectl delete svc prometheus -n monitoring
+kubectl delete svc grafana -n monitoring
+
+#Delete Namespace
+kubectl delete namespace <namespace-name>
+
+#elete Nodegroup (EKS with eksctl)
+eksctl delete nodegroup --cluster=my-eks-cluster --name=my-node-group --region=ap-south-1
+
+---------------------------------------------------Project Deployement--------------------------------------
+Im using Prometheus Pushgateway, Prometheus to scrap, Grafana.
+As we Know prometheus will scrap metrics data from Pushgateway so we need one config file were details is mentioned.
+To Acces All the UI externally we have to run services as loadbalancer
+Files:
+1.namespace.yaml
+2.pushgateway.yaml
+3.prometheus-config.yaml
+4.prometheus.yaml
+5.grafana.yaml
+
+Run Below files:
+
+kubectl apply -f namespace.yaml
+for others replace file name
+
+------------------------------------1.namespace.yaml--------------------------------------------------
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: monitoring
+
+-------------------------------------2.pushgateway.yaml-------------------------------------------------
+
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: pushgateway
+  namespace: monitoring
+  labels:
+    app: pushgateway
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: pushgateway
+  template:
+    metadata:
+      labels:
+        app: pushgateway
+    spec:
+      containers:
+        - name: pushgateway
+          image: prom/pushgateway
+          ports:
+            - containerPort: 9091
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: pushgateway
+  namespace: monitoring
+  labels:
+    app: pushgateway
+spec:
+  type: LoadBalancer
+  ports:
+    - port: 9091
+      targetPort: 9091
+  selector:
+    app: pushgateway
+
+--------------------------------------------3.prometheus-config.yaml---------------------------------------
+
+
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: prometheus-config
+  namespace: monitoring
+  labels:
+    app: prometheus
+data:
+  prometheus.yml: |
+    global:
+      scrape_interval: 10s
+
+    scrape_configs:
+      - job_name: 'pushgateway'
+        static_configs:
+          - targets: ['pushgateway:9091']
+
+-----------------------------------------4.prometheus.yaml------------------------------------------------
+
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: prometheus
+  namespace: monitoring
+  labels:
+    app: prometheus
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: prometheus
+  template:
+    metadata:
+      labels:
+        app: prometheus
+    spec:
+      containers:
+        - name: prometheus
+          image: prom/prometheus
+          args:
+            - "--config.file=/etc/prometheus/prometheus.yml"
+          ports:
+            - containerPort: 9090
+          volumeMounts:
+            - name: prometheus-config-volume
+              mountPath: /etc/prometheus/prometheus.yml
+              subPath: prometheus.yml
+      volumes:
+        - name: prometheus-config-volume
+          configMap:
+            name: prometheus-config
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: prometheus
+  namespace: monitoring
+  labels:
+    app: prometheus
+spec:
+  type: LoadBalancer
+  ports:
+    - port: 9090
+      targetPort: 9090
+  selector:
+    app: prometheus
+
+---------------------------------------------------5.grafana.yaml--------------------------------
+
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: grafana
+  namespace: monitoring
+  labels:
+    app: grafana
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: grafana
+  template:
+    metadata:
+      labels:
+        app: grafana
+    spec:
+      containers:
+        - name: grafana
+          image: grafana/grafana:latest
+          ports:
+            - containerPort: 3000
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: grafana
+  namespace: monitoring
+  labels:
+    app: grafana
+spec:
+  type: LoadBalancer
+  ports:
+    - port: 3000
+      targetPort: 3000
+  selector:
+    app: grafana
+
+
+------------------------------------------Note: Make sure PORT allowed in SG created by EKS---------------------------
